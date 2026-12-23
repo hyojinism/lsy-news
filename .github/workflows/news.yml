@@ -28,13 +28,13 @@ jobs:
           # ───── 설정 ─────
           KEYWORD = '이성윤'
           CHANNEL = '@lsy_news_2026'
+          EMOJI = '📰'         # 헤드라인 앞 그림. 예: '💥'
           TITLE_ONLY = False   # True 면 제목에 키워드가 있는 기사만
           EXCLUDE = []         # 동명이인 제외. 예: ['배우', '야구']
           # ────────────────
           import html, json, os, re, sys, time
           import urllib.error, urllib.parse, urllib.request
           import xml.etree.ElementTree as ET
-          from datetime import datetime, timedelta, timezone
           from email.utils import parsedate_to_datetime
 
           STATE = 'seen.txt'
@@ -83,7 +83,8 @@ jobs:
                       return
 
           def send(text):
-              data = json.dumps({'chat_id': CHANNEL, 'text': text, 'parse_mode': 'HTML'}).encode()
+              data = json.dumps({'chat_id': CHANNEL, 'text': text, 'parse_mode': 'HTML',
+                                 'link_preview_options': {'is_disabled': True}}).encode()
               for attempt in range(3):
                   req = urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage', data,
                                                {'Content-Type': 'application/json'})
@@ -148,10 +149,8 @@ jobs:
                       if not first:
                           if time.time() - now > 480 or fails >= 3:
                               break
-                          kst = datetime.fromtimestamp(a['ts'], timezone(timedelta(hours=9)))
-                          info = ' · '.join(x for x in (a['press'], kst.strftime('%m/%d %H:%M'), a['via']) if x)
                           try:
-                              send(f"<b>{html.escape(a['title'], False)}</b>\n{html.escape(info, False)}\n{html.escape(a['url'], False)}")
+                              send(f'{EMOJI} <a href="{html.escape(a["url"])}">{html.escape(a["title"], False)}</a>')
                               fails = 0
                           except Exception as e:
                               errors.append(str(e))
