@@ -1,0 +1,181 @@
+name: 이성윤 뉴스
+
+on:
+  schedule:
+    - cron: '3-59/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: news
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 새 기사 보내기
+        shell: python
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+        run: |
+          # ───── 설정 ─────
+          KEYWORD = '이성윤'
+          CHANNEL = '@lsy_news_2026'
+          TITLE_ONLY = False   # True 면 제목에 키워드가 있는 기사만
+          EXCLUDE = []         # 동명이인 제외. 예: ['배우', '야구']
+          # ────────────────
+          import html, json, os, re, sys, time
+          import urllib.error, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+
+          STATE = 'seen.txt'
+          DAY = 86400
+          TOKEN = os.environ.get('BOT_TOKEN', '').strip()
+          NAVER_ID = os.environ.get('NAVER_CLIENT_ID', '').strip()
+          NAVER_SECRET = os.environ.get('NAVER_CLIENT_SECRET', '').strip()
+
+          def get(url, headers=None):
+              req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', **(headers or {})})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.read()
+
+          def host(url):
+              return re.sub(r'^www\.', '', urllib.parse.urlsplit(url or '').hostname or '')
+
+          def google():
+              q = urllib.parse.quote(f'"{KEYWORD}" when:1d')
+              root = ET.fromstring(get(f'https://news.google.com/rss/search?hl=ko&gl=KR&ceid=KR:ko&q={q}'))
+              for it in root.iter('item'):
+                  src = it.find('source')
+                  press = (src.text or '') if src is not None else ''
+                  title = it.findtext('title') or ''
+                  if press:
+                      title = title.removesuffix(' - ' + press)
+                  yield dict(title=title, summary='', url=it.findtext('link'), press=press,
+                             host=host(src.get('url')) if src is not None else '',
+                             ts=parsedate_to_datetime(it.findtext('pubDate')).timestamp(), via='구글 뉴스')
+
+          def naver():
+              def clean(s):
+                  return html.unescape(re.sub(r'</?b>', '', s or '')).strip()
+              q = urllib.parse.quote(f'"{KEYWORD}"')
+              for start in range(1, 902, 100):
+                  items = json.loads(get(
+                      'https://naverapihub.apigw.ntruss.com/search/v1/news'
+                      f'?display=100&sort=date&format=json&start={start}&query={q}',
+                      {'X-NCP-APIGW-API-KEY-ID': NAVER_ID, 'X-NCP-APIGW-API-KEY': NAVER_SECRET}))['items']
+                  ts = 0
+                  for it in items:
+                      url = it.get('originallink') or it['link']
+                      ts = parsedate_to_datetime(it['pubDate']).timestamp()
+                      yield dict(title=clean(it['title']), summary=clean(it['description']), url=url,
+                                 press=host(url), host=host(url), ts=ts, via='네이버 뉴스')
+                  if len(items) < 100 or time.time() - ts > 2 * DAY:
+                      return
+
+          def send(text):
+              data = json.dumps({'chat_id': CHANNEL, 'text': text, 'parse_mode': 'HTML'}).encode()
+              for attempt in range(3):
+                  req = urllib.request.Request(f'https://api.telegram.org/bot{TOKEN}/sendMessage', data,
+                                               {'Content-Type': 'application/json'})
+                  try:
+                      urllib.request.urlopen(req, timeout=30).close()
+                      return
+                  except urllib.error.HTTPError as e:
+                      body = json.loads(e.read() or b'{}')
+                      wait = body.get('parameters', {}).get('retry_after')
+                      if not wait or wait > 60 or attempt == 2:
+                          raise RuntimeError(f"텔레그램 오류: {body.get('description', e.code)}") from None
+                      time.sleep(wait + 1)
+
+          def title_key(a):
+              domain = re.sub(r'^(m|news|mobile|view|biz)\.', '', a['host'])
+              return domain + '|' + re.sub(r'[^0-9A-Za-z가-힣一-龥]', '', a['title'])[:20]
+
+          def main():
+              if not TOKEN:
+                  sys.exit('BOT_TOKEN 이 없습니다. Settings > Secrets and variables > Actions 에 추가하세요.')
+              first = not os.path.exists(STATE)
+              now, errors, articles = time.time(), [], []
+              rows = []
+              if not first:
+                  with open(STATE, encoding='utf-8') as f:
+                      rows = [l.rstrip('\n').split('\t') for l in f if l.count('\t') == 3]
+              urls = {r[1] for r in rows}
+              keys = {}
+              for r in rows:
+                  keys.setdefault(r[3], r[2])
+
+              for name, fn, on in (('네이버', naver, NAVER_ID and NAVER_SECRET), ('구글', google, True)):
+                  if on:
+                      try:
+                          articles += list(fn())
+                      except Exception as e:
+                          errors.append(f'{name} 뉴스 수집 실패: {e}')
+
+              fresh = []
+              for a in articles:
+                  key = title_key(a)
+                  if not a['url'] or now - a['ts'] > 2 * DAY or a['url'] in urls:
+                      continue
+                  if TITLE_ONLY and KEYWORD not in a['title']:
+                      continue
+                  if any(w in a['title'] + ' ' + a['summary'] for w in EXCLUDE):
+                      continue
+                  if keys.get(key, a['via']) != a['via']:   # 네이버·구글 양쪽에 있는 기사
+                      continue
+                  urls.add(a['url'])
+                  keys.setdefault(key, a['via'])
+                  fresh.append(a)
+              fresh.sort(key=lambda a: a['ts'])
+
+              if first:
+                  if errors:
+                      sys.exit('\n'.join(errors))
+                  send(f'✅ 연결 완료. "{html.escape(KEYWORD)}" 새 기사를 이 채널로 보내드립니다.')
+              fails = 0
+              try:
+                  for a in fresh:
+                      if not first:
+                          if time.time() - now > 480 or fails >= 3:
+                              break
+                          kst = datetime.fromtimestamp(a['ts'], timezone(timedelta(hours=9)))
+                          info = ' · '.join(x for x in (a['press'], kst.strftime('%m/%d %H:%M'), a['via']) if x)
+                          try:
+                              send(f"<b>{html.escape(a['title'], False)}</b>\n{html.escape(info, False)}\n{html.escape(a['url'], False)}")
+                              fails = 0
+                          except Exception as e:
+                              errors.append(str(e))
+                              fails += 1
+                              continue
+                          finally:
+                              time.sleep(3.1)
+                      rows.append([str(int(now)), a['url'], a['via'], title_key(a)])
+              finally:
+                  with open(STATE, 'w', encoding='utf-8') as f:
+                      f.writelines('\t'.join(r) + '\n' for r in rows if now - int(r[0]) < 7 * DAY)
+              print('기존 기사 기록:' if first else '새 기사:', len(fresh), '건')
+              if errors:
+                  sys.exit('\n'.join(errors))
+
+          main()
+
+      - name: 보낸 기사 기억하기
+        if: always()
+        run: |
+          [ -f seen.txt ] || exit 0
+          git add seen.txt
+          git diff --cached --quiet && exit 0
+          git config user.name news-bot
+          git config user.email news-bot@users.noreply.github.com
+          git commit -qm "기사 기록"
+          git push -q
